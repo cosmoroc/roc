@@ -125,6 +125,10 @@ fn tableAtomicity(atomicity: RcAtomicity) LowLevelBuiltins.RcAtomicity {
     };
 }
 
+fn isThumbEabi(target: std.Target) bool {
+    return target.cpu.arch == .thumb and target.os.tag == .freestanding and target.abi == .eabi;
+}
+
 fn getLlvmTriple(target: std.Target) []const u8 {
     const arch = target.cpu.arch;
     if (arch == .x86_64) {
@@ -176,6 +180,10 @@ fn getLlvmTriple(target: std.Target) []const u8 {
         };
     }
     if (arch == .arm or arch == .armeb or arch == .thumb or arch == .thumbeb) {
+        if (isThumbEabi(target)) {
+            if (target.cpu.model == &std.Target.arm.cpu.cortex_m0plus) return roc_target.RocTarget.arm32cortexm0plus.toTriple();
+            if (target.cpu.model == &std.Target.arm.cpu.cortex_m33) return roc_target.RocTarget.arm32cortexm33.toTriple();
+        }
         return switch (target.os.tag) {
             .linux => if (target.abi == .musleabihf)
                 "arm-unknown-linux-musleabihf"
@@ -203,13 +211,15 @@ fn getLlvmTriple(target: std.Target) []const u8 {
             .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .linux, .plan9, .rtems, .serenity, .dragonfly, .freebsd, .netbsd, .openbsd, .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos, .windows, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => "wasm64-unknown-unknown",
         };
     }
-    if (arch == .riscv32) return "riscv32-unknown-unknown";
+    if (arch == .riscv32) return roc_target.RocTarget.riscv32hazard3.toTriple();
     if (arch == .riscv64) return "riscv64-unknown-unknown";
     return "unknown-unknown-unknown";
 }
 
 fn getLlvmDataLayout(target: std.Target) []const u8 {
     if (target.cpu.arch == .wasm32) return "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20";
+    if (isThumbEabi(target)) return "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
+    if (target.cpu.arch == .riscv32) return "e-m:e-p:32:32-i64:64-n32-S128";
     if (target.cpu.arch == .x86_64) {
         return switch (target.os.tag) {
             .windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
@@ -3382,6 +3392,7 @@ pub const MonoLlvmCodeGen = struct {
             .registers => |registers| {
                 ret_registers = registers;
                 ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
+                try self.addCAbiReturnAttrs(builder, &attrs_wip, registers);
             },
         }
 
@@ -10643,17 +10654,19 @@ pub const MonoLlvmCodeGen = struct {
         for (self.static_data_exports, variables) |data_export, *variable| {
             const image = (try self.frozenExportImage(data_export, false)) orelse
                 llvmInvariantFmt("materialized frozen data must have an LLVM constant representation", .{});
-            variable.* = builder.addVariable(
-                builder.strtabStringFmt(".roc.frozen.{s}", .{data_export.symbol_name}) catch return error.OutOfMemory,
-                image.ty,
-                .default,
-            ) catch return error.OutOfMemory;
-            variable.ptrConst(builder).global.setLinkage(.internal, builder);
+            // Provided values start at offset zero. Their backing nodes may have interior symbols.
+            std.debug.assert(!data_export.is_exported or data_export.symbol_offset == 0);
+            const name = if (data_export.is_exported)
+                builder.strtabString(data_export.symbol_name) catch return error.OutOfMemory
+            else
+                builder.strtabStringFmt(".roc.frozen.{s}", .{data_export.symbol_name}) catch return error.OutOfMemory;
+            variable.* = builder.addVariable(name, image.ty, .default) catch return error.OutOfMemory;
+            variable.ptrConst(builder).global.setLinkage(if (data_export.is_exported) .external else .internal, builder);
             // LLVM places constant zero arrays in rodata, storing every byte.
             // Frozen zero-fill allocations are semantically immutable but use
             // ordinary global storage so object emission can reserve BSS.
             const zero_fill = data_export.relocations.len == 0 and std.mem.allEqual(u8, data_export.bytes, 0);
-            variable.setMutability(if (zero_fill) .global else .constant, builder);
+            variable.setMutability(if (zero_fill and !data_export.is_exported) .global else .constant, builder);
             variable.setAlignment(LlvmBuilder.Alignment.fromByteUnits(data_export.alignment), builder);
             std.debug.assert(data_export.symbol_offset <= data_export.bytes.len);
             const offset = builder.intConst(self.ptrSizedIntType(), data_export.symbol_offset) catch return error.OutOfMemory;
@@ -15435,6 +15448,10 @@ pub const MonoLlvmCodeGen = struct {
             return layout.abi.aarch64Target(self.target.os.tag);
         } else if (arch == .x86_64) {
             return if (self.target.os.tag == .windows) .x86_64_windows else .x86_64_sysv;
+        } else if (isThumbEabi(self.target)) {
+            return .arm_aapcs;
+        } else if (arch == .riscv32) {
+            return .riscv32_ilp32;
         } else if (arch == .wasm32) {
             // WebAssembly 1.0 has no vector values, so a target without
             // simd128 passes vectors by lane, as the other backends do.
@@ -15470,12 +15487,51 @@ pub const MonoLlvmCodeGen = struct {
     /// and returns travel as i32 values with explicit extension/truncation at
     /// the ABI boundary.
     fn cAbiPieceLlvmType(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, piece: layout.abi.RegPiece) Error!LlvmBuilder.Type {
+        // Arm can pass an aggregate piece in a carrier wider than its payload.
+        if (piece.carrier_size) |bytes| {
+            return builder.intType(@as(u24, bytes) * 8) catch return error.OutOfMemory;
+        }
         if ((self.abiTarget() == .wasm32 or self.abiTarget() == .wasm32v1 or self.abiTarget() == .wasm64) and
             piece.class == .integer and piece.size < 4)
         {
             return .i32;
         }
         return pieceLlvmType(builder, piece);
+    }
+
+    /// The Arm and RISC-V C ABI carriers leave promotion to LLVM's attributes.
+    fn narrowCAbiAttr(
+        self: *const MonoLlvmCodeGen,
+        piece: layout.abi.RegPiece,
+    ) ?LlvmBuilder.Attribute {
+        return switch (self.abiTarget()) {
+            .arm_aapcs, .riscv32_ilp32 => switch (piece.extend) {
+                .none => null,
+                .zero => .zeroext,
+                .sign => .signext,
+            },
+            .aarch64,
+            .aarch64_macho,
+            .aarch64_windows,
+            .x86_64_sysv,
+            .x86_64_windows,
+            .wasm32,
+            .wasm32v1,
+            .wasm64,
+            => null,
+        };
+    }
+
+    fn addCAbiReturnAttrs(
+        self: *const MonoLlvmCodeGen,
+        builder: *LlvmBuilder,
+        attrs: *LlvmBuilder.FunctionAttributes.Wip,
+        registers: layout.abi.RegisterPlacement,
+    ) Error!void {
+        if (registers.pieces.len != 1) return;
+        if (self.narrowCAbiAttr(registers.pieces[0])) |attr| {
+            try attrs.addReturnAttr(attr, builder);
+        }
     }
 
     fn cAbiPieceIsSigned(self: *MonoLlvmCodeGen, layout_idx: layout.Idx) bool {
@@ -15572,6 +15628,9 @@ pub const MonoLlvmCodeGen = struct {
     ) Error!void {
         switch (registers.carrier) {
             .piecewise => for (registers.pieces) |piece| {
+                if (self.narrowCAbiAttr(piece)) |attr| {
+                    try attrs.addParamAttr(param_types.items.len, attr, builder);
+                }
                 try param_types.append(self.allocator, try self.cAbiPieceLlvmType(builder, piece));
             },
             .structure, .integer, .array => {
@@ -16033,6 +16092,7 @@ pub const MonoLlvmCodeGen = struct {
             .registers => |registers| {
                 ret_registers = registers;
                 ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
+                try self.addCAbiReturnAttrs(builder, &attrs_wip, registers);
             },
         }
 
@@ -16048,7 +16108,15 @@ pub const MonoLlvmCodeGen = struct {
                         try attrs_wip.addParamAttr(param_types.items.len, .{ .byval = a_ty }, builder);
                     }
                     try param_types.append(self.allocator, ptr_ty);
-                    try call_args.append(self.allocator, arg_ptr);
+                    const pointer = if (self.abiTarget() == .riscv32_ilp32) copy: {
+                        // A C callee can modify a by-value argument passed by reference.
+                        const sa = self.sizeAlignOf(arg_layout);
+                        const alignment = self.llvmAlignment(sa.alignment);
+                        const slot_ptr = try self.allocEntryBlockSlot(.i8, sa.size, alignment, "abi_arg_copy");
+                        try self.copyBytes(slot_ptr, arg_ptr, sa.size, alignment);
+                        break :copy slot_ptr;
+                    } else arg_ptr;
+                    try call_args.append(self.allocator, pointer);
                 },
                 .registers => |registers| try self.appendCAbiRegisterCallArg(
                     builder,
@@ -16086,6 +16154,13 @@ pub const MonoLlvmCodeGen = struct {
         return self.emitBuiltinCall(f, ret_type, param_types, args);
     }
 
+    fn useColdBuiltinShim(self: *const MonoLlvmCodeGen) bool {
+        // ARM M-profile and RISC-V do not use the preserve_most convention
+        // for builtin shims. Use each builtin's ordinary C signature there.
+        return self.cold_depth > 0 and !isThumbEabi(self.target) and
+            self.target.cpu.arch != .riscv32;
+    }
+
     /// Call a builtin that returns void. On a cold path, a builtin that writes
     /// a list or string result through its first parameter
     /// (`writesResultWordTriple`) is called through a shim that returns the
@@ -16096,7 +16171,7 @@ pub const MonoLlvmCodeGen = struct {
     /// the pointer dissolves. The slow arm of a backend-emitted inline fast
     /// path counts as a cold path (`enterInlineSlowArm`).
     fn callBuiltinVoid(self: *MonoLlvmCodeGen, f: BuiltinSymbol, param_types: []const LlvmBuilder.Type, args: []const LlvmBuilder.Value) Error!void {
-        if (self.cold_depth == 0 or !f.writesResultWordTriple()) {
+        if (!self.useColdBuiltinShim() or !f.writesResultWordTriple()) {
             _ = try self.emitBuiltinCall(f, .void, param_types, args);
             return;
         }
@@ -16119,7 +16194,7 @@ pub const MonoLlvmCodeGen = struct {
     ) Error!LlvmBuilder.Value {
         const wip = self.wip orelse return error.CompilationFailed;
         const builder = self.builder orelse return error.CompilationFailed;
-        if (self.cold_depth > 0) {
+        if (self.useColdBuiltinShim()) {
             // A call on a cold path still clobbers the whole caller-saved
             // register set, which forces the register allocator to spill any
             // loop-carried value alive across it -- in the hot loop, not the

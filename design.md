@@ -34462,6 +34462,14 @@ The output that static archives previously stood in for on wasm (a linked,
 loadable, no-entry module) is `Shared`, not `Archive`; `Archive` is never a
 linked module.
 
+The MCU targets (`arm32cortexm0plus`, `arm32cortexm33`, and `riscv32hazard3`)
+are freestanding ELF32 targets. For these targets, specialized LLVM Archive
+output contains ELF32 object code with exported functions and data symbols.
+LLVM emits provided data as read-only globals alongside private frozen data.
+The object code uses the static relocation model. The consumer links
+the archive into an executable and supplies any required host callbacks and
+target runtime symbols.
+
 For wasm targets, `exports:` is the complete final host-visible function ABI.
 Every named function is a link root and is emitted in the module export
 section; no other host function becomes public. An explicitly empty list means

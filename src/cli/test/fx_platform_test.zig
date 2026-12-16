@@ -733,7 +733,7 @@ test "Linux executable builds use static PIE with platform-owned and default sta
     const target = switch (roc_target.classifyCpuArch(builtin.cpu.arch)) {
         .x86_64 => "--target=x64musl",
         .aarch64 => "--target=arm64musl",
-        .aarch64_be, .arm, .wasm32, .other => return error.SkipZigTest,
+        .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => return error.SkipZigTest,
     };
     const allocator = testing.allocator;
     const io = testing.io;

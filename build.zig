@@ -598,7 +598,7 @@ fn withoutSha256Floor(b: *std.Build, target: ResolvedTarget) ResolvedTarget {
     switch (roc_target.classifyCpuArch(target.result.cpu.arch)) {
         .x86_64 => query.cpu_features_add.removeFeature(@backingInt(std.Target.x86.Feature.sha)),
         .aarch64 => query.cpu_features_add.removeFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
-        .aarch64_be, .arm, .wasm32, .other => return target,
+        .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => return target,
     }
     return b.resolveTargetQuery(query);
 }
@@ -658,7 +658,7 @@ fn addSha256Floor(query: *std.Target.Query) void {
     const arch = query.cpu_arch orelse builtin.target.cpu.arch;
     switch (roc_target.classifyCpuArch(arch)) {
         .aarch64 => query.cpu_features_add.addFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
-        .x86_64, .aarch64_be, .arm, .wasm32, .other => {},
+        .x86_64, .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => {},
     }
 }
 
@@ -2336,6 +2336,8 @@ pub fn build(b: *std.Build) void {
     const run_test_dylib_step = b.step("run-test-dylib", "Build a Roc shared library and run it through the loader test");
     const build_test_archive_step = b.step("build-test-archive", "Build the Roc static archive consumer and the archive checks");
     const run_test_archive_step = b.step("run-test-archive", "Build a Roc static archive, link a consumer against it, and run it");
+    const build_test_mcu_archives_step = b.step("build-test-mcu-archives", "Build and link freestanding microcontroller archives");
+    const run_test_mcu_archives_step = b.step("run-test-mcu-archives", "Run the freestanding MCU archive consumers under QEMU user-mode emulation");
     const run_check_machine_code_shim_archive_step = b.step("run-check-machine-code-shim-archive", "Check that the machine-code shim keeps compiler-private support local");
     const build_coverage_tools_step = b.step("build-coverage-tools", "Build parser coverage tools");
     const run_coverage_parser_step = b.step("run-coverage-parser", "Run parser tests with kcov code coverage");
@@ -4595,6 +4597,57 @@ pub fn build(b: *std.Build) void {
         run_wasm_pic_check_llvm.addFileArg(wasm_archive_llvm_output);
         run_wasm_pic_check_llvm.step.dependOn(&build_wasm_archive_app_llvm.step);
         run_test_archive_step.dependOn(&run_wasm_pic_check_llvm.step);
+    }
+
+    // Link a freestanding consumer against each MCU archive. The target's
+    // compiler-rt supplies machine libcalls, with no board SDK or emulator.
+    {
+        const mcu_sources = b.addWriteFiles();
+        const mcu_fixture = mcu_sources.addCopyDirectory(b.path("test/archive/mcu"), "mcu", .{
+            .include_extensions = &.{".roc"},
+        });
+        const mcu_targets = [_]roc_target.RocTarget{
+            .arm32cortexm0plus,
+            .arm32cortexm33,
+            .riscv32hazard3,
+        };
+        for (mcu_targets) |mcu_target| {
+            const resolved = b.resolveTargetQuery(mcu_target.llvmTargetQuery());
+            for ([_][]const u8{ "speed", "size" }) |opt| {
+                const name = b.fmt("{s}-{s}", .{ mcu_target.toName(), opt });
+                const archive = b.addRunArtifact(roc_exe);
+                archive.step.dependOn(build_roc_step);
+                archive.addArgs(&.{
+                    "build",
+                    b.fmt("--opt={s}", .{opt}),
+                    "--specialize=yes",
+                    b.fmt("--target={s}", .{mcu_target.toName()}),
+                });
+                archive.addFileArg(mcu_fixture.path(b, "app.roc"));
+                const archive_name = b.fmt("{s}.a", .{name});
+                const output = archive.addPrefixedOutputFileArg("--output=", archive_name);
+
+                const consumer = b.addExecutable(.{
+                    .name = b.fmt("mcu-archive-{s}", .{name}),
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("test/archive/mcu/consumer.zig"),
+                        .target = resolved,
+                        .optimize = .small,
+                    }),
+                });
+                consumer.root_module.addObjectFile(output);
+                consumer.entry = .{ .symbol_name = "_start" };
+                consumer.bundle_compiler_rt = true;
+                const executable = consumer.getEmittedBin();
+                executable.addStepDependencies(build_test_mcu_archives_step);
+
+                const emulator = if (mcu_target == .riscv32hazard3) "qemu-riscv32" else "qemu-arm";
+                const run_consumer = b.addSystemCommand(&.{ emulator, "-cpu", "max" });
+                run_consumer.addFileArg(executable);
+                run_test_mcu_archives_step.dependOn(&run_consumer.step);
+            }
+        }
+        build_test_archive_step.dependOn(build_test_mcu_archives_step);
     }
 
     // Check fx platform test coverage convenience step
